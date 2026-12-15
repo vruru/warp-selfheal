@@ -78,14 +78,18 @@ account_value() {
 register_account() {
   local file=$1
   [ -x "$API_SCRIPT" ] || die "registration helper is missing: $API_SCRIPT"
-  "$API_SCRIPT" --file "$file" --register >/dev/null
+  # The API helper retries indefinitely. Never let it hold the A/B lock forever.
+  if ! timeout -k 5s 30s "$API_SCRIPT" --file "$file" --register >/dev/null || [ ! -s "$file" ]; then
+    log 'peer registration failed or timed out; keeping current configuration'
+    return 1
+  fi
   chmod 600 "$file"
 }
 
 cancel_account() {
   local file=$1
   [ -s "$file" ] || return 0
-  "$API_SCRIPT" --file "$file" --cancle >/dev/null 2>&1 || \
+  timeout -k 5s 30s "$API_SCRIPT" --file "$file" --cancle >/dev/null 2>&1 || \
     log "warning: could not unregister retired peer recorded in $file"
 }
 
@@ -820,6 +824,90 @@ mark_rotation() {
   counter_set "last_rotate_$1" "$(date +%s)"
 }
 
+slot_wg() {
+  local slot=$1 op=$2
+  shift 2
+  case "$slot" in
+    a) wg "$op" sockswg "$@" ;;
+    b) ip netns exec "$NS_B" wg "$op" warp-b "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Never use "wg show ... dump": it includes the private key.
+slot_sample() {
+  local slot=$1 port hs traffic
+  port=$(slot_wg "$slot" show listen-port) || return 1
+  hs=$(slot_wg "$slot" show latest-handshakes | cut -f2) || return 1
+  traffic=$(slot_wg "$slot" show transfer | cut -f2-) || return 1
+  [[ $port =~ ^[1-9][0-9]*$ && $hs =~ ^[0-9]+$ &&
+     $traffic =~ ^[0-9]+$'\t'[0-9]+$ ]] || return 1
+  printf '%s %s %s\n' "$port" "$hs" "$traffic"
+}
+
+# Probe the kernel path itself, independent of Dante, DNS and site policy.
+slot_trace() {
+  local slot=$1
+  local -a prefix=()
+  if [ "$slot" = b ]; then prefix=(ip netns exec "$NS_B"); fi
+  "${prefix[@]}" curl -q -4fs --noproxy '*' --interface 172.16.0.2 \
+    --max-time "$2" https://1.1.1.1/cdn-cgi/trace | grep -Ex 'warp=(on|plus)' >/dev/null
+}
+
+# Called only under the blue/green lock. 0 = qualified, 1 = ordinary failure,
+# 2 = local recovery pending (allow failover but defer disruptive slot repairs).
+check_slot() {
+  local slot=$1 file="$STATE_DIR/udp-$1" now last sample port hs rx tx
+  local at=0 old_port=0 old_hs=0 old_rx=0 old_tx=0 new_port
+  if "health_$slot" >/dev/null; then
+    rm -f "$file"
+    return 0
+  fi
+  if [[ $slot = a ]] && { [ ! -r /etc/wireguard/sockswg.conf ] ||
+       grep -Eqi '^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*[1-9]' /etc/wireguard/sockswg.conf; }; then
+    return 1
+  fi
+  sample=$(slot_sample "$slot" 2>/dev/null) || return 1
+  read -r port hs rx tx <<<"$sample"
+  now=$(date +%s)
+  # An idle tunnel can have an old handshake and still be healthy.
+  if (( now - hs < 180 )) || slot_trace "$slot" 5; then
+    rm -f "$file"
+    return 1
+  fi
+  last=$(counter_get "last_rebind_$slot")
+  if (( now - last < 60 )); then return 2; fi
+  if (( now - last < 300 )); then return 1; fi
+  if [ -s "$file" ]; then read -r at old_port old_hs old_rx old_tx <"$file" || at=0; fi
+  printf '%s %s\n' "$now" "$sample" >"$file" || return 1
+  if (( now - at < 10 || now - at > 150 || old_port != port || hs != old_hs )); then
+    return 2
+  fi
+  # No outbound traffic (or a working return path) is not a stuck handshake.
+  (( rx == old_rx && tx > old_tx )) || return 1
+  curl -q -4fs --noproxy '*' --max-time 5 -o /dev/null https://1.1.1.1/cdn-cgi/trace || return 2
+  # Recheck after probing: a delayed reply or a replaced interface cancels the action.
+  sample=$(slot_sample "$slot") || return 1
+  read -r old_port old_hs old_rx old_tx <<<"$sample"
+  (( port == old_port && hs == old_hs && rx == old_rx )) || return 2
+  counter_set "last_rebind_$slot" "$(date +%s)" || return 1
+  rm -f "$file"
+  if ! slot_wg "$slot" set listen-port 0; then
+    log "slot $slot: UDP rebind failed"
+    return 1
+  fi
+  new_port=$(slot_wg "$slot" show listen-port) || return 1
+  log "slot $slot: stale handshake, local UDP port $port -> $new_port"
+  if [[ $new_port != "$port" ]] && slot_trace "$slot" 12 &&
+     sample=$(slot_sample "$slot") && read -r old_port old_hs old_rx old_tx <<<"$sample" &&
+     (( old_hs > hs )) && "health_$slot" >/dev/null; then
+    log "slot $slot: WARP path verified after rebind"
+    return 0
+  fi
+  log "slot $slot: recovery not yet confirmed; keeping failover available"
+  return 2
+}
+
 check() {
   require_root
   install -d -m 700 "$STATE_DIR"
@@ -827,8 +915,11 @@ check() {
   flock -n 9 || exit 0
   local active a_ok=0 b_ok=0 b_candidate_ok=0 a_candidate_ok=0 failures a_ip b_ip
   active=$(cat "$ACTIVE_FILE" 2>/dev/null || printf a)
-  health_a >/dev/null && a_ok=1 || true
-  health_b >/dev/null && b_ok=1 || true
+  local a_rc=0 b_rc=0
+  check_slot a || a_rc=$?
+  check_slot b || b_rc=$?
+  if [ "$a_rc" = 0 ]; then a_ok=1; fi
+  if [ "$b_rc" = 0 ]; then b_ok=1; fi
   [ "$a_ok" = 1 ] && a_ip=$(public_ip_a || true) || a_ip=
   [ "$b_ok" = 1 ] && b_ip=$(public_ip_b || true) || b_ip=
   # Automatic repair is health-driven only. Egress diversity and an optimal
@@ -847,7 +938,7 @@ check() {
         counter_set b_candidate_fail "$failures"
         log "inactive B candidate failed qualification ($failures/$CANDIDATE_FAIL_THRESHOLD)"
       fi
-      if [ "$failures" -ge "$CANDIDATE_FAIL_THRESHOLD" ] && rotation_due b; then
+      if [ "$b_rc" != 2 ] && [ "$failures" -ge "$CANDIDATE_FAIL_THRESHOLD" ] && rotation_due b; then
         mark_rotation b
         if repair_b; then
           b_ok=1
@@ -879,7 +970,7 @@ check() {
       counter_set a_recover 0
     fi
   else
-    if [ "$a_candidate_ok" != 1 ] && a_drain_complete && rotation_due a; then
+    if [ "$a_rc" != 2 ] && [ "$a_candidate_ok" != 1 ] && a_drain_complete && rotation_due a; then
       mark_rotation a
       if repair_a; then
         a_ok=1
