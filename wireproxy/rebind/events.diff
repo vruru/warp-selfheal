@@ -1,0 +1,21 @@
+--- a/device/device.go
++++ b/device/device.go
+@@ -20,1 +20,2 @@
+ type Device struct {
++	retry retryState
+@@ -45,1 +46,2 @@
+-		port          uint16 // listening port
++		port          uint16 // listening port
++		pinned        bool
+--- a/device/uapi.go
++++ b/device/uapi.go
+@@ -218,1 +218,2 @@
+-		device.net.port = uint16(port)
++		device.net.port = uint16(port)
++		device.net.pinned = port != 0
+--- a/device/timers.go
++++ b/device/timers.go
+@@ -105,1 +105,2 @@
+-		peer.SendHandshakeInitiation(true)
++		peer.onRetry()
++		peer.SendHandshakeInitiation(true)

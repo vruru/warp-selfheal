@@ -2,25 +2,47 @@
 
 set -euo pipefail
 
-VERSION=${VERSION:-1.1.3-selfheal.2}
-export GOTOOLCHAIN=go1.27.2
+VERSION=${VERSION:-1.1.3-selfheal.3}
+export GOTOOLCHAIN=go1.27.5
 GOVULNCHECK=${GOVULNCHECK:-govulncheck}
 command -v "$GOVULNCHECK" >/dev/null || { echo "govulncheck is required before publishing" >&2; exit 1; }
 command -v upx >/dev/null || { echo "upx is required for supported Linux architectures" >&2; exit 1; }
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-SOURCE_DIR="$SCRIPT_DIR/source"
-STAGE_DIR=$(mktemp -d)
+OUTPUT_DIR=${OUTPUT_DIR:-"$SCRIPT_DIR"}
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wireproxy-build.XXXXXXXX")
 trap 'rm -rf "$STAGE_DIR"' EXIT
+mkdir -p "$OUTPUT_DIR"
+cp -R "$SCRIPT_DIR/source" "$STAGE_DIR/source"
+SOURCE_DIR="$STAGE_DIR/source"
+# Integrate only in the temporary build tree. Never edit the shared module cache.
+(
+  cd "$SOURCE_DIR"
+  go mod vendor
+  cd vendor/golang.zx2c4.com/wireguard
+  git apply --no-index --unidiff-zero "$SCRIPT_DIR/rebind/events.diff"
+  cp "$SCRIPT_DIR/rebind/bridge.go" device/wp_bridge.go
+)
 
-for arch in amd64 arm64 s390x; do
+for arch in ${ARCHES:-amd64 arm64 s390x}; do
+  case $arch in
+    amd64) cpu=x86_64; rust_target=x86_64-unknown-linux-musl ;;
+    arm64) cpu=aarch64; rust_target=aarch64-unknown-linux-musl ;;
+    s390x) cpu=s390x; rust_target=s390x-unknown-linux-gnu ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+  esac
   output_dir="$STAGE_DIR/$arch"
   mkdir -p "$output_dir"
   (
     cd "$SOURCE_DIR"
-    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build \
+    # Freestanding Rust object: no libc, allocation or dynamic runtime.
+    rustc +stable --edition=2024 --target "$rust_target" --crate-type=lib \
+      --emit=obj -C panic=abort -C opt-level=3 "$SCRIPT_DIR/rebind/retry.rs" \
+      -o "vendor/golang.zx2c4.com/wireguard/device/retry_linux_${arch}.syso"
+    export CC="zig cc -target $cpu-linux-musl"
+    CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go build -mod=vendor -tags=netgo,osusergo \
       -buildvcs=false \
       -trimpath \
-      -ldflags "-X main.version=$VERSION" \
+      -ldflags "-linkmode=external -extldflags=-static -X main.version=$VERSION" \
       -o "$output_dir/wireproxy" \
       ./cmd/wireproxy
   )
@@ -30,7 +52,7 @@ for arch in amd64 arm64 s390x; do
     upx -q "$output_dir/wireproxy"
     upx -t "$output_dir/wireproxy"
   fi
-  python3 - "$output_dir/wireproxy" "$SCRIPT_DIR/wireproxy_linux_${arch}.tar.gz" <<'PY'
+  python3 - "$output_dir/wireproxy" "$OUTPUT_DIR/wireproxy_linux_${arch}.tar.gz" <<'PY'
 import gzip
 import os
 import sys
@@ -54,6 +76,6 @@ PY
 done
 
 (
-  cd "$SCRIPT_DIR"
+  cd "$OUTPUT_DIR"
   shasum -a 256 wireproxy_linux_*.tar.gz > SHA256SUMS
 )
